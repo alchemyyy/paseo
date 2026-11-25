@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Show OMP 19.1 HTML questions and return form answers in Paseo.
+
 ## 0.17.4 - 2026-11-23
 
 ### Fixed
