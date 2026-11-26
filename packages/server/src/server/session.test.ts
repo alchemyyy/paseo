@@ -330,6 +330,7 @@ interface SessionForTestOptions {
     resolveForge?: ReturnType<typeof vi.fn>;
     getWorkspaceGitMetadata?: ReturnType<typeof vi.fn>;
     getProjectSlug?: ReturnType<typeof vi.fn>;
+    setFetchFocus?: ReturnType<typeof vi.fn>;
   };
   workspaceRegistry?: { get: ReturnType<typeof vi.fn> };
   projectRegistry?: Partial<SessionOptions["projectRegistry"]>;
@@ -385,6 +386,7 @@ function createSessionForTest(options: SessionForTestOptions = {}): Session {
     // adapter's cache. The resolved forge here is github, so delegate to it.
     invalidateForge: vi.fn((cwd: string) => github.invalidate({ cwd })),
     getProjectSlug: vi.fn(),
+    setFetchFocus: vi.fn(),
     ...options.workspaceGitService,
   };
   const messages = options.messages ?? [];
@@ -2093,6 +2095,36 @@ test("push token registration can be revoked by the connected client", async () 
       payload: { requestId: "revoke-1" },
     },
   ]);
+});
+
+test("a heartbeat focuses background git fetch on the visible client's focused agent", async () => {
+  const setFetchFocus = vi.fn();
+  const session = createSessionForTest({
+    agentManager: {
+      getAgent: vi.fn((agentId: string) =>
+        agentId === "agent-1" ? { id: agentId, cwd: "/tmp/focused-repo/packages/app" } : null,
+      ),
+    },
+    workspaceGitService: { setFetchFocus },
+  });
+  const heartbeat = (appVisible: boolean) =>
+    session.handleMessage({
+      type: "client_heartbeat",
+      deviceType: "web",
+      focusedAgentId: "agent-1",
+      lastActivityAt: "2026-08-10T00:00:00.000Z",
+      appVisible,
+    });
+
+  await heartbeat(true);
+  await heartbeat(false);
+
+  const ownerId = setFetchFocus.mock.calls[0]?.[0].ownerId;
+  expect(setFetchFocus.mock.calls).toEqual([
+    [{ ownerId, cwds: ["/tmp/focused-repo/packages/app"] }],
+    [{ ownerId, cwds: [] }],
+  ]);
+  expect(typeof ownerId).toBe("string");
 });
 
 test("push token revocation only acknowledges durable removal", async () => {

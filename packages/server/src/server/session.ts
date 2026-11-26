@@ -1477,6 +1477,7 @@ export class Session {
       .catch((err) => this.sessionLogger.error({ err }, "Failed to release source subscriptions"));
     this.clientSources.delete(source);
     this.refreshObservationProducers();
+    this.publishFetchFocus();
   }
 
   private compareTimelineCursors(
@@ -5607,6 +5608,22 @@ export class Session {
     if (metadata.pushToken) {
       this.pushNotifications.renew(metadata.pushToken);
     }
+    this.publishFetchFocus();
+  }
+
+  // Background git fetch runs only for repositories a visible client is looking at.
+  private publishFetchFocus(): void {
+    const cwds = new Set<string>();
+    for (const { activity } of this.clientSources.values()) {
+      if (!activity?.appVisible || !activity.focusedAgentId) {
+        continue;
+      }
+      const cwd = this.agentManager.getAgent(activity.focusedAgentId)?.cwd;
+      if (cwd) {
+        cwds.add(cwd);
+      }
+    }
+    this.workspaceGitService.setFetchFocus({ ownerId: this.sessionId, cwds: [...cwds] });
   }
 
   private async clearFocusedTerminalAttention(terminalId: string): Promise<void> {
@@ -9652,6 +9669,7 @@ export class Session {
     this.checkoutSession.cleanup();
 
     this.workspaceGitObserver.dispose();
+    this.workspaceGitService.setFetchFocus({ ownerId: this.sessionId, cwds: [] });
   }
 }
 

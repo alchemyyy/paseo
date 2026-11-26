@@ -70,12 +70,20 @@ Terminals do not live in the daemon process: their PTYs run in a detached termin
 survives daemon restarts, crashes and upgrades. See [terminal-worker.md](terminal-worker.md).
 
 Project identity is daemon-global rather than session-owned. After registry bootstrap, the daemon's
-project Git observer keeps one non-recursive watch on each lexically equivalent active project root
-and listens only for the root `.git` entry, with a slow rescan as a missed-event fallback. It runs
-for empty projects and without connected clients, then fans metadata changes through the WebSocket
-server to capability-aware sessions. It deliberately does not use the broad recursive working-tree
-watcher or the per-session Git observer: those are checkout/status mechanisms and intentionally do
-not retain non-Git directories.
+project Git observer runs one full reconciliation pass, then reads Git only for a project it has a
+reason to suspect. It keeps one non-recursive watch on each lexically equivalent active project root
+and listens only for the root `.git` entry; an event there reconciles that project's root and
+workspaces, never the others. On Windows that entry fires whenever a file directly inside `.git` is
+rewritten (FETCH_HEAD, a HEAD or index lock), so reconciling every project per event reads Git for
+every repository many times a minute. Workspace placement also follows the snapshots the workspace
+git store already computes, with no extra Git command: a linked worktree's branch switch writes
+under the common `.git/worktrees/` and never touches its project root. A slow stat-only sweep
+archives workspaces whose directory vanished and reconciles a project whose root just became
+reachable again; neither case produces a Git event. The observer runs for empty projects and
+without connected clients, then fans metadata changes through the WebSocket server to
+capability-aware sessions. It deliberately does not use the broad recursive working-tree watcher or
+the per-session Git observer: those are checkout/status mechanisms and intentionally do not retain
+non-Git directories.
 
 Workspace git and forge runtime data belongs to one daemon-level, directory-keyed store.
 Workspace descriptors, checkout diff subscriptions, and script metadata read the last known
@@ -83,6 +91,10 @@ snapshot from that store, so reconnecting clients receive it before refresh comp
 Refcounted git watches feed the store through snapshot-updated events; their lifetime controls
 refresh only. Session cleanup and workspace archive retain the data. Removing the final active
 workspace for a directory clears it. The store lives in memory and resets on daemon restart.
+Background `git fetch` follows client focus rather than subscriptions: a session reports the cwd
+of the agent each visible client focuses (`client_heartbeat`), and only repositories holding one
+are fetched, on focus and every three minutes while it lasts. Every workspace in a sidebar is
+subscribed, so fetching by subscription refreshes remotes nobody is looking at.
 
 **Key modules:**
 

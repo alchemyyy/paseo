@@ -948,6 +948,19 @@ export type CheckoutStatusGit = CheckoutStatusGitNonPaseo | CheckoutStatusGitPas
 
 export type CheckoutStatusResult = CheckoutStatus | CheckoutStatusGit;
 
+type CheckoutPlacementField =
+  | "isGit"
+  | "repoRoot"
+  | "mainRepoRoot"
+  | "currentBranch"
+  | "remoteUrl"
+  | "isPaseoOwnedWorktree";
+
+export type CheckoutPlacement =
+  | CheckoutStatus
+  | Pick<CheckoutStatusGitNonPaseo, CheckoutPlacementField>
+  | Pick<CheckoutStatusGitPaseo, CheckoutPlacementField>;
+
 export type CheckoutDiffResult =
   | { diff: string; structured?: ParsedDiffFile[]; diffTooLarge?: false }
   | { diff: ""; structured: []; diffTooLarge: true };
@@ -2624,6 +2637,55 @@ export async function getCheckoutStatus(
     aheadBehind,
     ...upstream,
     ...remotes,
+    remoteUrl,
+    isPaseoOwnedWorktree: false,
+  };
+}
+
+/**
+ * Where a checkout sits: repository, worktree root, main repository and branch. Reads no
+ * working-tree status, upstream, push target, pull request or ahead/behind counts, so it stays
+ * cheap enough to run for every project and workspace on reconciliation passes.
+ */
+export async function getCheckoutPlacement(
+  cwd: string,
+  context?: CheckoutContext,
+): Promise<CheckoutPlacement> {
+  const inspected = await inspectCheckoutContext(cwd, context);
+  if (!inspected) {
+    return { isGit: false };
+  }
+  const { worktreeRoot, currentBranch, remoteUrl } = inspected;
+  const mainRepoRoot = await getMainRepoRootFromCommonDir(
+    cwd,
+    inspected.gitCommonDir,
+    context,
+  ).catch(() => null);
+
+  // getCheckoutStatus counts a Paseo worktree as Paseo-owned only when a base ref resolves. Both
+  // readings feed the same records, so they must agree or a workspace flips between them. The
+  // stored base ref is a metadata file read; Git runs only for a worktree that stored none.
+  if (inspected.paseoWorktree.isPaseoOwnedWorktree) {
+    const metadata = await readPaseoWorktreeMetadata(inspected.paseoWorktree.worktreeRoot);
+    const baseRef = storedBaseRefFromMetadata(metadata) ?? (await resolveBaseRef(cwd, context));
+    if (baseRef) {
+      return {
+        isGit: true,
+        repoRoot: worktreeRoot,
+        mainRepoRoot: mainRepoRoot ?? worktreeRoot,
+        currentBranch,
+        remoteUrl,
+        isPaseoOwnedWorktree: true,
+      };
+    }
+  }
+
+  return {
+    isGit: true,
+    repoRoot: worktreeRoot,
+    mainRepoRoot:
+      mainRepoRoot && resolve(mainRepoRoot) !== resolve(worktreeRoot) ? mainRepoRoot : null,
+    currentBranch,
     remoteUrl,
     isPaseoOwnedWorktree: false,
   };

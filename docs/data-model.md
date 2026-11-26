@@ -10,11 +10,11 @@ Git remote and otherwise uses the local project root. Consumers never derive it 
 Creation persists it with the project, and normal boot reconciliation fills it for
 older records where the field is absent—there is no migration.
 
-`kind` and `projectKey` are mutable metadata, not identity. Workspace reconciliation watches active project roots and
-updates those fields and `updatedAt` when Git facts change, preserving the project's ID, root path,
-names, and workspace foreign keys. Attached workspaces are independently refreshed
-from their own cwd, so an explicit project root never implies a workspace checkout. Empty projects
-are observed too.
+`kind` and `projectKey` are mutable metadata, not identity. Workspace reconciliation updates those
+fields and `updatedAt` when Git facts change, preserving the project's ID, root path, names, and
+workspace foreign keys; [architecture.md](architecture.md) lists what triggers it. Attached
+workspaces are independently refreshed from their own cwd, so an explicit project root never
+implies a workspace checkout. Empty projects are observed too.
 
 The workspace registry model defines placement once: initial directory/worktree construction,
 mutable reconciliation fields, and the persisted-to-wire checkout projection. Its update policy

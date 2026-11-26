@@ -22,6 +22,7 @@ import {
   WorkspaceReconciliationService,
 } from "./workspace-reconciliation-service.js";
 import { deriveProjectKey } from "./project-key.js";
+import type { WorkspaceGitSubscription } from "./workspace-git-service.js";
 
 let probeDirectory: string;
 let probePath: string;
@@ -72,6 +73,10 @@ function createCapturingLogger() {
   return { logger: logger as unknown as pino.Logger, infoRecords, warnRecords };
 }
 
+function ignoreSnapshotUpdates(): WorkspaceGitSubscription {
+  return { unsubscribe: () => undefined };
+}
+
 function createWorkspaceGitServiceStub(
   metadataByCwd: Record<
     string,
@@ -85,6 +90,7 @@ function createWorkspaceGitServiceStub(
   >,
 ) {
   return {
+    onSnapshotUpdated: ignoreSnapshotUpdates,
     getCheckout: async (cwd: string) => {
       const metadata = metadataByCwd[cwd];
       if (!metadata) {
@@ -138,6 +144,10 @@ class TestCheckouts {
   async getCheckout(cwd: string): Promise<ProjectCheckoutLitePayload> {
     this.reads.push(cwd);
     return this.checkouts.get(cwd) ?? createCheckout(cwd);
+  }
+
+  onSnapshotUpdated(): WorkspaceGitSubscription {
+    return ignoreSnapshotUpdates();
   }
 }
 
@@ -620,6 +630,7 @@ describe("WorkspaceReconciliationService", () => {
       workspaceRegistry,
       logger: createTestLogger(),
       workspaceGitService: {
+        onSnapshotUpdated: ignoreSnapshotUpdates,
         getCheckout: async (cwd) => {
           readStarted.resolve();
           await allowRead.promise;
@@ -690,6 +701,7 @@ describe("WorkspaceReconciliationService", () => {
       logger: createTestLogger(),
       inspectDirectory: async () => "directory",
       workspaceGitService: {
+        onSnapshotUpdated: ignoreSnapshotUpdates,
         getCheckout: async (cwd) => {
           if (cwd === projectRoot) {
             return createCheckout(cwd, { isGit: true, currentBranch: "main", worktreeRoot: cwd });
@@ -886,6 +898,7 @@ describe("WorkspaceReconciliationService", () => {
       logger: createTestLogger(),
       inspectDirectory: async () => "directory",
       workspaceGitService: {
+        onSnapshotUpdated: ignoreSnapshotUpdates,
         async getCheckout(cwd, options) {
           reads.push({ cwd, priority: options?.priority });
           inFlight += 1;
@@ -1703,6 +1716,7 @@ describe("WorkspaceReconciliationService", () => {
       workspaceRegistry,
       logger: createTestLogger(),
       workspaceGitService: {
+        onSnapshotUpdated: ignoreSnapshotUpdates,
         getCheckout: async (cwd) => {
           if (cwd === workspaceRoot) throw new Error("Git read failed");
           return createCheckout(cwd, { isGit: true, currentBranch: "main", worktreeRoot: cwd });
@@ -1767,6 +1781,7 @@ describe("WorkspaceReconciliationService", () => {
       workspaceRegistry,
       logger: createTestLogger(),
       workspaceGitService: {
+        onSnapshotUpdated: ignoreSnapshotUpdates,
         getCheckout: async (cwd) => {
           if (cwd === replacedWorkspace) {
             throw new Error("Git cannot use a regular file as cwd");

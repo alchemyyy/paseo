@@ -273,6 +273,7 @@ function createFallbackWorkspaceGitService(): WorkspaceGitService {
     onSnapshotUpdated: () => ({
       unsubscribe: () => {},
     }),
+    setFetchFocus: () => {},
     getCheckout: async (cwd: string) => ({
       cwd,
       isGit: false,
@@ -322,6 +323,7 @@ function createFallbackWorkspaceGitService(): WorkspaceGitService {
       workspaceObservationSetupAdmissionActiveCount: 0,
       workspaceObservationSetupAdmissionPendingCount: 0,
       fetchInFlightCount: 0,
+      fetchScheduledRepositoryCount: 0,
       snapshotUpdatedListenerCount: 0,
       watcherErrorCallbackCount: 0,
       fileObserver: {

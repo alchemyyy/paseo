@@ -603,6 +603,7 @@ describe("WorkspaceGitService checkout observation", () => {
       hasOriginRemote: vi.fn(async () => true),
       runGitFetch,
     });
+    service.setFetchFocus({ ownerId: "client", cwds: [REPO_CWD] });
     const listener = vi.fn();
     const subscription = service.registerWorkspace({ cwd: REPO_CWD }, listener);
     await service.getSnapshot(REPO_CWD);
@@ -670,6 +671,7 @@ describe("WorkspaceGitService checkout observation", () => {
         };
       }),
     });
+    service.setFetchFocus({ ownerId: "client", cwds: [REPO_CWD] });
     const subscription = service.registerWorkspace({ cwd: REPO_CWD }, vi.fn());
     await fetchWindowOpen.promise;
     await vi.waitFor(() => {
@@ -723,6 +725,7 @@ describe("WorkspaceGitService checkout observation", () => {
         hasOriginRemote: vi.fn(async () => true),
         runGitFetch,
       });
+      service.setFetchFocus({ ownerId: "client", cwds: [REPO_CWD] });
       const subscription = service.registerWorkspace({ cwd: REPO_CWD }, vi.fn());
       await vi.waitFor(() => {
         expect(runGitFetch).toHaveBeenCalledTimes(1);
@@ -773,6 +776,7 @@ describe("WorkspaceGitService checkout observation", () => {
         };
       }),
     });
+    service.setFetchFocus({ ownerId: "client", cwds: [REPO_CWD] });
     const subscription = service.registerWorkspace({ cwd: REPO_CWD }, vi.fn());
     await afterSnapshot.promise;
     await vi.waitFor(() => {
@@ -836,6 +840,7 @@ describe("WorkspaceGitService checkout observation", () => {
           };
         }),
       });
+      service.setFetchFocus({ ownerId: "client", cwds: [REPO_CWD] });
       const subscription = service.registerWorkspace({ cwd: REPO_CWD }, vi.fn());
       await vi.waitFor(() => {
         // An idle fetch count also holds before observation setup starts.
@@ -912,6 +917,7 @@ describe("WorkspaceGitService checkout observation", () => {
       hasOriginRemote: vi.fn(async () => true),
       runGitFetch,
     });
+    service.setFetchFocus({ ownerId: "client", cwds: [REPO_CWD] });
     const subscription = service.registerWorkspace({ cwd: REPO_CWD }, vi.fn());
 
     await service.getSnapshot(REPO_CWD);
@@ -973,6 +979,7 @@ describe("WorkspaceGitService checkout observation", () => {
         return { changes: [], nonRemoteRefsChanged: false, error: null };
       }),
     });
+    service.setFetchFocus({ ownerId: "client", cwds: [REPO_CWD] });
     const workspaceRuntimeStore = createWorkspaceRuntimeStore();
     service.onSnapshotUpdated((snapshot) => workspaceRuntimeStore.set(snapshot));
     const subscription = service.registerWorkspace({ cwd: REPO_CWD }, vi.fn());
@@ -1029,6 +1036,7 @@ describe("WorkspaceGitService checkout observation", () => {
       error: null,
     }));
     const service = createService(watcher, { getCheckoutSnapshotFacts, runGitFetch });
+    service.setFetchFocus({ ownerId: "client", cwds: [REPO_CWD] });
     const subscription = service.registerWorkspace({ cwd: REPO_CWD }, vi.fn());
     await vi.waitFor(() => {
       expect(getCheckoutSnapshotFacts).toHaveBeenCalledTimes(1);
@@ -1464,6 +1472,7 @@ describe("WorkspaceGitService checkout observation", () => {
       runGitCommand,
       runGitFetch,
     });
+    service.setFetchFocus({ ownerId: "client", cwds: worktrees });
     const subscriptions = worktrees.map((cwd) => service.registerWorkspace({ cwd }, vi.fn()));
 
     await vi.waitFor(() => {

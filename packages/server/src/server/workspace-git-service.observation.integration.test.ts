@@ -136,6 +136,85 @@ test("a fresh checkout read makes a newly initialized repository available to ca
   expect(realpathSync.native(repoRoot)).toBe(realpathSync.native(repo));
 }, 30_000);
 
+test("a checkout read reports placement without reading working-tree status", async () => {
+  const root = realpathSync(mkdtempSync(path.join(tmpdir(), "paseo-checkout-placement-")));
+  const repo = path.join(root, "repo");
+  const worktree = path.join(root, "feature-worktree");
+  const plainDir = path.join(root, "plain");
+  mkdirSync(repo);
+  mkdirSync(plainDir);
+  const git = (...args: string[]) =>
+    execFileSync("git", ["-c", "commit.gpgsign=false", ...args], { cwd: repo, stdio: "pipe" });
+  git("init", "-b", "main");
+  git("config", "user.email", "test@example.com");
+  git("config", "user.name", "Test");
+  git("remote", "add", "origin", "https://example.com/acme/repo.git");
+  writeFileSync(path.join(repo, "README.md"), "base\n");
+  git("add", ".");
+  git("commit", "-m", "base");
+  git("worktree", "add", "-b", "feature", worktree);
+  writeFileSync(path.join(repo, "README.md"), "dirty\n");
+  const service = new WorkspaceGitServiceImpl({
+    logger: pino({ enabled: false }),
+    paseoHome: path.join(root, "home"),
+  });
+  cleanup.push(async () => {
+    await service.dispose();
+    rmSync(root, { recursive: true, force: true });
+  });
+  const nativePath = (value: string | null) => (value ? realpathSync.native(value) : value);
+  const readPlacement = async (cwd: string) => {
+    const checkout = await service.getCheckout(cwd);
+    return {
+      ...checkout,
+      worktreeRoot: nativePath(checkout.worktreeRoot),
+      mainRepoRoot: nativePath(checkout.mainRepoRoot),
+    };
+  };
+
+  startGitCommandMetrics();
+  const placements = [
+    await readPlacement(repo),
+    await readPlacement(worktree),
+    await readPlacement(plainDir),
+  ];
+  const commands = stopGitCommandMetrics().submissions.map((command) => command.args[0]);
+
+  expect(placements).toEqual([
+    {
+      cwd: repo,
+      isGit: true,
+      currentBranch: "main",
+      remoteUrl: "https://example.com/acme/repo.git",
+      worktreeRoot: realpathSync.native(repo),
+      isPaseoOwnedWorktree: false,
+      mainRepoRoot: null,
+    },
+    {
+      cwd: worktree,
+      isGit: true,
+      currentBranch: "feature",
+      remoteUrl: "https://example.com/acme/repo.git",
+      worktreeRoot: realpathSync.native(worktree),
+      isPaseoOwnedWorktree: false,
+      mainRepoRoot: realpathSync.native(repo),
+    },
+    {
+      cwd: plainDir,
+      isGit: false,
+      currentBranch: null,
+      remoteUrl: null,
+      worktreeRoot: null,
+      isPaseoOwnedWorktree: false,
+      mainRepoRoot: null,
+    },
+  ]);
+  expect(commands.length).toBeGreaterThan(0);
+  expect(commands).not.toContain("status");
+  expect(commands).not.toContain("rev-list");
+  expect(commands).not.toContain("merge-base");
+}, 30_000);
+
 test("recursive observation updates tracked state and prunes ignored storms", async () => {
   const tempDir = realpathSync(mkdtempSync(path.join(tmpdir(), "paseo-git-observation-")));
   const repoDir = path.join(tempDir, "repo");

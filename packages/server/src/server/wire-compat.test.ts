@@ -296,6 +296,7 @@ function createSessionForWireCompatTest(options?: {
       async getProjectSlug() {
         return "project";
       },
+      setFetchFocus() {},
     } as unknown as SessionOptions["workspaceGitService"],
     daemonConfigStore:
       new EmptyDaemonConfigStore() as unknown as SessionOptions["daemonConfigStore"],

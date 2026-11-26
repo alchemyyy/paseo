@@ -1254,6 +1254,7 @@ describe("WorkspaceGitServiceImpl", () => {
       hasOriginRemote,
       runGitFetch,
     });
+    service.setFetchFocus({ ownerId: "client", cwds: [REPO_CWD] });
 
     const first = service.registerWorkspace({ cwd: REPO_CWD }, vi.fn());
     const second = service.registerWorkspace({ cwd: secondCwd }, vi.fn());
@@ -1313,6 +1314,7 @@ describe("WorkspaceGitServiceImpl", () => {
       hasOriginRemote: vi.fn(async () => true),
       runGitFetch,
     });
+    service.setFetchFocus({ ownerId: "client", cwds: [REPO_CWD] });
     const first = service.registerWorkspace({ cwd: REPO_CWD }, vi.fn());
     const second = service.registerWorkspace(
       { cwd: join(REPO_CWD, "packages", "server") },
@@ -1376,6 +1378,7 @@ describe("WorkspaceGitServiceImpl", () => {
         return result;
       }),
     });
+    service.setFetchFocus({ ownerId: "client", cwds: [REPO_CWD] });
     const first = service.registerWorkspace({ cwd: REPO_CWD }, vi.fn());
     const second = service.registerWorkspace(
       { cwd: join(REPO_CWD, "packages", "server") },
@@ -1437,6 +1440,7 @@ describe("WorkspaceGitServiceImpl", () => {
         };
       }),
     });
+    service.setFetchFocus({ ownerId: "client", cwds: [REPO_CWD] });
     const listener = vi.fn();
     const subscription = service.registerWorkspace({ cwd: REPO_CWD }, listener);
     await vi.waitFor(() => {
@@ -2183,6 +2187,7 @@ describe("WorkspaceGitServiceImpl with workspace folders that no longer exist", 
         deletions: 0,
       }));
       const service = createService(git.deps);
+      service.setFetchFocus({ ownerId: "client", cwds: [deletedWorktree, survivingWorktree] });
       try {
         const deletedSubscription = service.registerWorkspace({ cwd: deletedWorktree }, vi.fn());
         await waitForObservationToSettle(service, 1);
@@ -2232,6 +2237,7 @@ describe("WorkspaceGitServiceImpl with workspace folders that no longer exist", 
     const secondWorktree = await createTemporaryFolder();
     const git = createFolderBackedGit({ facts: linkedWorktreeFacts(gitCommonDir) });
     const service = createService(git.deps);
+    service.setFetchFocus({ ownerId: "client", cwds: [firstWorktree, secondWorktree] });
     const firstSubscription = service.registerWorkspace({ cwd: firstWorktree }, vi.fn());
     await waitForObservationToSettle(service, 1);
     const secondSubscription = service.registerWorkspace({ cwd: secondWorktree }, vi.fn());
@@ -2339,6 +2345,7 @@ describe("WorkspaceGitServiceImpl with workspace folders that no longer exist", 
     const worktree = await createTemporaryFolder();
     const git = createFolderBackedGit({ facts: linkedWorktreeFacts(gitCommonDir) });
     const service = createService(git.deps);
+    service.setFetchFocus({ ownerId: "client", cwds: [worktree] });
     const subscription = service.registerWorkspace({ cwd: worktree }, vi.fn());
     await waitForObservationToSettle(service, 1);
     await rm(worktree, { recursive: true, force: true });
@@ -2658,5 +2665,106 @@ describe("WorkspaceGitServiceImpl with workspace folders that no longer exist", 
     expect(await workspaceFolderExists(folder)).toBe(true);
     expect(await workspaceFolderExists(join(folder, "missing"))).toBe(false);
     expect(await workspaceFolderExists(join(file, "nested"))).toBe(false);
+  });
+});
+
+describe("WorkspaceGitServiceImpl background fetch focus", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  async function observeRepository() {
+    const runGitFetch = vi.fn(async (_cwd: string) => ({ changes: [], error: null }));
+    const service = createService({ runGitFetch, now: () => new Date() });
+    const subscription = service.registerWorkspace({ cwd: REPO_CWD }, vi.fn());
+    await waitForObservationToSettle(service, 1);
+    return {
+      service,
+      async fetchesAfter(advanceMs: number): Promise<number> {
+        await vi.advanceTimersByTimeAsync(advanceMs);
+        return runGitFetch.mock.calls.length;
+      },
+      async firstFetch(): Promise<void> {
+        await settle(() => {
+          expect(runGitFetch).toHaveBeenCalledTimes(1);
+        });
+      },
+      async close(): Promise<void> {
+        subscription.unsubscribe();
+        await service.dispose();
+      },
+    };
+  }
+
+  test("a repository no client is looking at is never fetched", async () => {
+    const repository = await observeRepository();
+
+    expect(await repository.fetchesAfter(3 * BACKGROUND_GIT_FETCH_INTERVAL_MS)).toBe(0);
+    expect(repository.service.getMetrics().fetchScheduledRepositoryCount).toBe(0);
+
+    await repository.close();
+  });
+
+  test("focus fetches a stale repository at once, then every interval until focus leaves", async () => {
+    const repository = await observeRepository();
+
+    repository.service.setFetchFocus({ ownerId: "client", cwds: [REPO_CWD] });
+    await repository.firstFetch();
+    expect(await repository.fetchesAfter(BACKGROUND_GIT_FETCH_INTERVAL_MS - 1)).toBe(1);
+    expect(await repository.fetchesAfter(1)).toBe(2);
+
+    repository.service.setFetchFocus({ ownerId: "client", cwds: [] });
+    expect(await repository.fetchesAfter(3 * BACKGROUND_GIT_FETCH_INTERVAL_MS)).toBe(2);
+    expect(repository.service.getMetrics().fetchScheduledRepositoryCount).toBe(0);
+
+    await repository.close();
+  });
+
+  test("focus that returns within the interval waits for the interval to elapse", async () => {
+    const repository = await observeRepository();
+    const third = BACKGROUND_GIT_FETCH_INTERVAL_MS / 3;
+
+    repository.service.setFetchFocus({ ownerId: "client", cwds: [REPO_CWD] });
+    await repository.firstFetch();
+    await repository.fetchesAfter(third);
+    repository.service.setFetchFocus({ ownerId: "client", cwds: [] });
+    await repository.fetchesAfter(third);
+    repository.service.setFetchFocus({ ownerId: "client", cwds: [REPO_CWD] });
+
+    expect(await repository.fetchesAfter(third - 1)).toBe(1);
+    expect(await repository.fetchesAfter(1)).toBe(2);
+
+    await repository.close();
+  });
+
+  test("a focused cwd inside a workspace focuses that workspace's repository", async () => {
+    const repository = await observeRepository();
+
+    repository.service.setFetchFocus({
+      ownerId: "client",
+      cwds: [join(REPO_CWD, "packages", "server")],
+    });
+
+    await repository.firstFetch();
+    await repository.close();
+  });
+
+  test("a repository stays focused until every owner clears its focus", async () => {
+    const repository = await observeRepository();
+
+    repository.service.setFetchFocus({ ownerId: "desktop", cwds: [REPO_CWD] });
+    repository.service.setFetchFocus({ ownerId: "phone", cwds: [REPO_CWD] });
+    await repository.firstFetch();
+    repository.service.setFetchFocus({ ownerId: "desktop", cwds: [] });
+    expect(await repository.fetchesAfter(BACKGROUND_GIT_FETCH_INTERVAL_MS)).toBe(2);
+
+    repository.service.setFetchFocus({ ownerId: "phone", cwds: [] });
+    expect(await repository.fetchesAfter(3 * BACKGROUND_GIT_FETCH_INTERVAL_MS)).toBe(2);
+
+    await repository.close();
   });
 });

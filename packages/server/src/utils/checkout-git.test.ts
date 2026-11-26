@@ -30,6 +30,7 @@ import {
   getCheckoutDiff,
   getCheckoutShortstat,
   getPullRequestStatus,
+  getCheckoutPlacement,
   getCheckoutStatus,
   getCheckoutWorktreeState,
   checkoutResolvedBranch,
@@ -1723,6 +1724,26 @@ const x = 1;
       aheadBehind: { ahead: 0, behind: 0 },
       aheadOfOrigin: null,
     });
+  });
+
+  it("reads the placement the full status reports, for a Paseo worktree and its main checkout", async () => {
+    setupRemoteTrackingMain(repoDir, tempDir);
+    const worktree = await createLegacyWorktreeForTest({
+      branchName: "placed-feature",
+      cwd: repoDir,
+      baseBranch: "main",
+      worktreeSlug: "placed-feature",
+      paseoHome,
+    });
+
+    const worktreePlacement = await getCheckoutPlacement(worktree.worktreePath, { paseoHome });
+    expect(worktreePlacement).toMatchObject({ isGit: true, isPaseoOwnedWorktree: true });
+    expect(await getCheckoutStatus(worktree.worktreePath, { paseoHome })).toMatchObject(
+      worktreePlacement,
+    );
+    const mainPlacement = await getCheckoutPlacement(repoDir, { paseoHome });
+    expect(mainPlacement).toMatchObject({ isGit: true, isPaseoOwnedWorktree: false });
+    expect(await getCheckoutStatus(repoDir, { paseoHome })).toMatchObject(mainPlacement);
   });
 
   it("does not report local-only no-track worktree commits as ahead of origin", async () => {

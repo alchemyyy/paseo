@@ -21,10 +21,15 @@ import {
   type ReconciliationTimer,
   WorkspaceReconciliationService,
 } from "./workspace-reconciliation-service.js";
+import type {
+  WorkspaceGitRuntimeSnapshot,
+  WorkspaceGitSnapshotUpdatedListener,
+} from "./workspace-git-service.js";
+import { createNoGitWorkspaceRuntimeSnapshot } from "./test-utils/workspace-git-service-stub.js";
 
 const TIMESTAMP = "2026-07-15T00:00:00.000Z";
 const DEBOUNCE_MS = 10;
-const RESCAN_INTERVAL_MS = 50;
+const SWEEP_INTERVAL_MS = 50;
 const cleanupPaths: string[] = [];
 
 afterEach(() => {
@@ -174,7 +179,8 @@ class ObservedPlacements {
   private readonly lifecycleEvents: string[] = [];
   private readonly service: WorkspaceReconciliationService;
   private started = false;
-  private checkoutReadCount = 0;
+  private readonly checkoutReadCwds: string[] = [];
+  private readonly snapshotListeners = new Set<WorkspaceGitSnapshotUpdatedListener>();
 
   constructor(private readonly specs: ProjectSpec[]) {
     cleanupPaths.push(this.home);
@@ -194,12 +200,22 @@ class ObservedPlacements {
     this.service = new WorkspaceReconciliationService({
       projectRegistry: this.projects,
       workspaceRegistry: this.workspaces,
-      workspaceGitService: { getCheckout: async (cwd) => this.readCheckout(cwd) },
+      workspaceGitService: {
+        getCheckout: async (cwd) => this.readCheckout(cwd),
+        onSnapshotUpdated: (listener) => {
+          this.snapshotListeners.add(listener);
+          return {
+            unsubscribe: () => {
+              this.snapshotListeners.delete(listener);
+            },
+          };
+        },
+      },
       logger,
       watchProjectRoot,
       clock: this.clock,
       debounceMs: DEBOUNCE_MS,
-      rescanIntervalMs: RESCAN_INTERVAL_MS,
+      directorySweepIntervalMs: SWEEP_INTERVAL_MS,
       onProjectUpdate: (update) => {
         this.projectEvents.push(update);
         this.lifecycleEvents.push(
@@ -304,6 +320,33 @@ class ObservedPlacements {
     rmSync(workspace.cwd, { recursive: true, force: true });
   }
 
+  removeDirectory(relative: string): void {
+    rmSync(this.absolute(relative), { recursive: true, force: true });
+  }
+
+  createDirectory(relative: string): void {
+    mkdirSync(this.absolute(relative), { recursive: true });
+  }
+
+  /** Publishes a snapshot the way WorkspaceGitService does after its own refresh. */
+  publishSnapshot(
+    relativeCwd: string,
+    git: { isGit: boolean; currentBranch: string | null },
+  ): void {
+    const cwd = this.absolute(relativeCwd);
+    const base = createNoGitWorkspaceRuntimeSnapshot(cwd);
+    const snapshot: WorkspaceGitRuntimeSnapshot = {
+      ...base,
+      git: {
+        ...base.git,
+        isGit: git.isGit,
+        currentBranch: git.currentBranch,
+        repoRoot: git.isGit ? cwd : null,
+      },
+    };
+    for (const listener of this.snapshotListeners) listener(snapshot);
+  }
+
   get projectUpdates(): ProjectUpdate[] {
     return [...this.projectEvents];
   }
@@ -321,7 +364,16 @@ class ObservedPlacements {
   }
 
   get gitReads(): number {
-    return this.checkoutReadCount;
+    return this.checkoutReadCwds.length;
+  }
+
+  /** Every checkout read so far, relative to the fixture home, in read order. */
+  get gitReadPaths(): string[] {
+    return [...this.checkoutReadCwds];
+  }
+
+  get snapshotSubscribers(): number {
+    return this.snapshotListeners.size;
   }
 
   get pendingTimers(): number {
@@ -369,7 +421,7 @@ class ObservedPlacements {
   }
 
   private async readCheckout(cwd: string): Promise<ProjectCheckoutLitePayload> {
-    this.checkoutReadCount += 1;
+    this.checkoutReadCwds.push(path.relative(this.home, cwd));
     const configured = [...this.checkoutByCwd.entries()].find(([root]) =>
       areEquivalentPaths(root, cwd),
     )?.[1];
@@ -462,7 +514,112 @@ describe("observed workspace placement", () => {
     observed.dispose();
   });
 
-  test("recovers errored and temporarily unavailable watchers on the periodic pass", async () => {
+  test("a root Git event reads checkouts only for that project's root and workspaces", async () => {
+    const observed = new ObservedPlacements([
+      {
+        id: "project-a",
+        root: "a",
+        workspaces: [
+          { id: "workspace-a-one", cwd: "a/one" },
+          { id: "workspace-a-two", cwd: "a/two" },
+        ],
+      },
+      {
+        id: "project-b",
+        root: "b",
+        workspaces: [{ id: "workspace-b-one", cwd: "b/one" }],
+      },
+    ]);
+    await observed.start();
+
+    observed.change("a", ".git");
+    await observed.advanceBy(DEBOUNCE_MS);
+
+    expect(observed.gitReadPaths.sort()).toEqual([
+      "a",
+      path.join("a", "one"),
+      path.join("a", "two"),
+    ]);
+    observed.dispose();
+  });
+
+  test("a workspace snapshot refreshes that workspace's placement without reading Git", async () => {
+    const observed = new ObservedPlacements([
+      {
+        id: "project-one",
+        root: "repo",
+        workspaces: [
+          { id: "workspace-feature", cwd: "repo/feature" },
+          { id: "workspace-other", cwd: "repo/other" },
+        ],
+      },
+    ]);
+    await observed.start();
+
+    observed.publishSnapshot("repo/feature", { isGit: true, currentBranch: "feature/one" });
+    observed.publishSnapshot("repo/feature", { isGit: true, currentBranch: "feature/two" });
+    await observed.advanceBy(DEBOUNCE_MS);
+
+    expect(await observed.placement("workspace-feature")).toMatchObject({
+      kind: "local_checkout",
+      branch: "feature/two",
+      displayName: "Durable workspace-feature",
+    });
+    expect(await observed.placement("workspace-other")).toMatchObject({
+      kind: "directory",
+      branch: null,
+    });
+    expect(observed.workspaceBatches).toEqual([["workspace-feature"]]);
+    expect(observed.projectUpdates).toEqual([]);
+    expect(observed.gitReads).toBe(0);
+    observed.dispose();
+  });
+
+  test("ignores snapshots of directories that are not Git checkouts", async () => {
+    const observed = new ObservedPlacements([
+      {
+        id: "project-one",
+        root: "repo",
+        workspaces: [{ id: "workspace-one", cwd: "repo/feature" }],
+      },
+    ]);
+    await observed.start();
+    const before = await observed.placement("workspace-one");
+
+    observed.publishSnapshot("repo/feature", { isGit: false, currentBranch: null });
+    await observed.advanceBy(DEBOUNCE_MS);
+    // A non-Git snapshot also drops a pending Git snapshot of the same directory.
+    observed.publishSnapshot("repo/feature", { isGit: true, currentBranch: "stale" });
+    observed.publishSnapshot("repo/feature", { isGit: false, currentBranch: null });
+    await observed.advanceBy(DEBOUNCE_MS);
+
+    expect(await observed.placement("workspace-one")).toEqual(before);
+    expect(observed.workspaceBatches).toEqual([]);
+    expect(observed.gitReads).toBe(0);
+    observed.dispose();
+  });
+
+  test("disposal unsubscribes from workspace snapshots", async () => {
+    const observed = new ObservedPlacements([
+      {
+        id: "project-one",
+        root: "repo",
+        workspaces: [{ id: "workspace-one", cwd: "repo/feature" }],
+      },
+    ]);
+    await observed.start();
+    expect(observed.snapshotSubscribers).toBe(1);
+    observed.publishSnapshot("repo/feature", { isGit: true, currentBranch: "pending" });
+
+    observed.dispose();
+    await observed.advanceBy(DEBOUNCE_MS);
+
+    expect(observed.snapshotSubscribers).toBe(0);
+    expect(observed.pendingTimers).toBe(0);
+    expect((await observed.placement("workspace-one"))?.branch).toBeNull();
+  });
+
+  test("recovers errored and temporarily unavailable watchers on the periodic sweep", async () => {
     const observed = new ObservedPlacements([
       { id: "project-errored", root: "errored" },
       { id: "project-unavailable", root: "unavailable" },
@@ -473,36 +630,82 @@ describe("observed workspace placement", () => {
 
     observed.watcherFailed("errored");
     expect(observed.watchedRoots()).toEqual([]);
-    await observed.advanceBy(RESCAN_INTERVAL_MS);
+    await observed.advanceBy(SWEEP_INTERVAL_MS);
 
     expect(observed.watchedRoots()).toEqual(["errored", "unavailable"]);
     expect(observed.closedRoots()).toEqual(["errored"]);
     observed.dispose();
   });
 
-  test("archives missing workspace directories on the periodic pass", async () => {
+  test("sweeps missing workspace directories without reading Git", async () => {
     const observed = new ObservedPlacements([
       {
         id: "project-one",
         root: "repo",
-        workspaces: [{ id: "workspace-one", cwd: "repo/worktree-one" }],
+        workspaces: [
+          { id: "workspace-one", cwd: "repo/worktree-one" },
+          { id: "workspace-two", cwd: "repo/worktree-two" },
+        ],
       },
     ]);
     await observed.start();
-    await observed.deleteWorkspaceDirectory("workspace-one");
+    await observed.advanceBy(SWEEP_INTERVAL_MS);
+    expect(observed.workspaceBatches).toEqual([]);
 
-    await observed.advanceBy(RESCAN_INTERVAL_MS);
+    await observed.deleteWorkspaceDirectory("workspace-one");
+    await observed.advanceBy(SWEEP_INTERVAL_MS);
 
     expect((await observed.placement("workspace-one"))?.archivedAt).toEqual(expect.any(String));
+    expect((await observed.placement("workspace-two"))?.archivedAt).toBeNull();
     expect(observed.workspaceBatches).toEqual([["workspace-one"]]);
     const archived = await observed.placement("workspace-one");
-    await observed.advanceBy(RESCAN_INTERVAL_MS);
+    await observed.advanceBy(SWEEP_INTERVAL_MS);
     expect(await observed.placement("workspace-one")).toEqual(archived);
     expect(observed.workspaceBatches).toEqual([["workspace-one"]]);
+    expect(observed.gitReads).toBe(0);
     observed.dispose();
   });
 
-  test("preserves a periodic full pass queued behind metadata reconciliation", async () => {
+  test("reconciles only the project whose root came back on the periodic sweep", async () => {
+    const observed = new ObservedPlacements([
+      {
+        id: "project-returning",
+        root: "returning",
+        workspaces: [{ id: "workspace-returning", cwd: "returning/feature" }],
+      },
+      {
+        id: "project-steady",
+        root: "steady",
+        workspaces: [{ id: "workspace-steady", cwd: "steady/feature" }],
+      },
+    ]);
+    await observed.start();
+
+    observed.removeDirectory("returning");
+    await observed.advanceBy(SWEEP_INTERVAL_MS);
+    // An unreachable root withholds archives: its whole location is unavailable.
+    expect((await observed.placement("workspace-returning"))?.archivedAt).toBeNull();
+    expect(observed.gitReads).toBe(0);
+
+    observed.createDirectory("returning/feature");
+    observed.makeProjectGit("project-returning", "main");
+    await observed.advanceBy(SWEEP_INTERVAL_MS);
+
+    expect(observed.gitReadPaths.sort()).toEqual(["returning", path.join("returning", "feature")]);
+    expect(observed.projectUpdates).toEqual([
+      {
+        kind: "upsert",
+        project: expect.objectContaining({ projectId: "project-returning", kind: "git" }),
+      },
+    ]);
+    expect(observed.workspaceBatches).toEqual([["workspace-returning"]]);
+
+    await observed.advanceBy(SWEEP_INTERVAL_MS);
+    expect(observed.gitReads).toBe(2);
+    observed.dispose();
+  });
+
+  test("preserves a periodic sweep queued behind a root reconciliation", async () => {
     const observed = new ObservedPlacements([
       {
         id: "project-one",
@@ -518,7 +721,7 @@ describe("observed workspace placement", () => {
     await observed.deleteWorkspaceDirectory("workspace-one");
     const workspaceBatch = observed.waitForWorkspaceBatch();
 
-    await observed.advanceBy(RESCAN_INTERVAL_MS);
+    await observed.advanceBy(SWEEP_INTERVAL_MS);
     metadataRead.release();
     await metadataPass;
     await workspaceBatch;

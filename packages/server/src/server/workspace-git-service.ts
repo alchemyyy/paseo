@@ -20,6 +20,7 @@ import {
   getCheckoutSnapshotFacts,
   getCheckoutShortstat,
   getCheckoutStatus,
+  getCheckoutPlacement,
   getCheckoutWorktreeState,
   getPullRequestStatus,
   forgeAuthStateFromError,
@@ -86,6 +87,10 @@ const WORKSPACE_GIT_WATCH_DEBOUNCE_MS = 1_000;
 // A target outlives its last listener this long, so a reconnecting client reuses its snapshot
 // and watchers instead of re-reading every checkout.
 const WORKSPACE_GIT_RELEASE_GRACE_MS = 90_000;
+// A fetch spawns a dozen processes (remote helper, credential manager, auto maintenance) and its
+// FETCH_HEAD write wakes every metadata watcher on the repository. Fetch only a repository holding
+// a cwd that a client is looking at (`setFetchFocus`): once when focus arrives and the last fetch
+// is at least this old, then at this cadence until focus leaves.
 export const BACKGROUND_GIT_FETCH_INTERVAL_MS = 180_000;
 const FETCH_METADATA_ECHO_TTL_MS = 5_000;
 export const WORKSPACE_GIT_OBSERVATION_REENSURE_INTERVAL_MS = 60_000;
@@ -232,6 +237,11 @@ export interface WorkspaceGitService {
 
   /** Publishes computed snapshot changes independently of workspace UI subscriptions. */
   onSnapshotUpdated(listener: WorkspaceGitSnapshotUpdatedListener): WorkspaceGitSubscription;
+  /**
+   * Replaces the cwds one owner (a client session) is looking at with the app visible. Background
+   * fetch runs only for repositories holding a focused cwd. Empty cwds clear the owner.
+   */
+  setFetchFocus(params: WorkspaceGitFetchFocus): void;
   getCheckout(
     cwd: string,
     options?: WorkspaceGitCheckoutReadOptions,
@@ -299,6 +309,8 @@ export interface WorkspaceGitServiceMetrics {
   workspaceObservationSetupAdmissionActiveCount: number;
   workspaceObservationSetupAdmissionPendingCount: number;
   fetchInFlightCount: number;
+  // Repositories with a pending background fetch: focused by a client and backed by an origin.
+  fetchScheduledRepositoryCount: number;
   snapshotUpdatedListenerCount: number;
   watcherErrorCallbackCount: number;
   fileObserver: FileObserverDiagnostics;
@@ -367,6 +379,11 @@ export interface WorkspaceGitCheckoutReadOptions {
   priority?: GitProcessPriority;
 }
 
+export interface WorkspaceGitFetchFocus {
+  ownerId: string;
+  cwds: readonly string[];
+}
+
 // A caller waiting on a merged refresh keeps it out of the background lane.
 function mergeRefreshOrigins(
   pending: WorkspaceGitRefreshOrigin,
@@ -414,6 +431,7 @@ interface WorkspaceGitServiceDependencies {
   getCheckoutSnapshotFacts: typeof getCheckoutSnapshotFacts;
   getCheckoutRefDerivedState: typeof getCheckoutRefDerivedState;
   getCheckoutStatus: typeof getCheckoutStatus;
+  getCheckoutPlacement: typeof getCheckoutPlacement;
   getCheckoutShortstat: typeof getCheckoutShortstat;
   getCheckoutWorktreeState: typeof getCheckoutWorktreeState;
   getCheckoutDiff: typeof getCheckoutDiff;
@@ -517,7 +535,11 @@ interface RepoGitTarget {
   fallbackPollTimer: NodeJS.Timeout | null;
   fallbackPollQuietTickCount: number;
   recovery: WatchRecoveryState;
-  intervalId: NodeJS.Timeout | null;
+  // Pending focused background fetch; null while no client looks at the repository.
+  fetchTimer: NodeJS.Timeout | null;
+  // Cached origin lookup, started the first time the repository gains fetch focus.
+  hasOrigin: Promise<boolean> | null;
+  lastFetchStartedAtMs: number | null;
   fetchInFlight: boolean;
   bufferedFetchMetadataEvents: FileChange[];
   recentFetchRemoteRefChanges: Map<
@@ -631,6 +653,7 @@ function buildDefaultWorkspaceGitServiceDeps(
     getCheckoutSnapshotFacts,
     getCheckoutRefDerivedState,
     getCheckoutStatus,
+    getCheckoutPlacement,
     getCheckoutShortstat,
     getCheckoutWorktreeState,
     getCheckoutDiff,
@@ -691,6 +714,7 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
   private readonly snapshotUpdatedListeners = new Set<WorkspaceGitSnapshotUpdatedListener>();
   private readonly workspaceTargets = new Map<string, WorkspaceGitTarget>();
   private readonly repoTargets = new Map<string, RepoGitTarget>();
+  private readonly fetchFocusByOwner = new Map<string, Set<string>>();
   private readonly workingTreeWatchTargets = new Map<string, WorkingTreeWatchTarget>();
   private readonly workingTreeWatchSetups = new Map<string, Promise<WorkingTreeWatchTarget>>();
   private readonly workingTreeWatchResolutions = new Map<string, Promise<WorkingTreeWatchTarget>>();
@@ -781,6 +805,27 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
     };
   }
 
+  setFetchFocus(params: WorkspaceGitFetchFocus): void {
+    // Sessions clear their focus during their own cleanup, which can run after daemon shutdown
+    // disposed this service; there is nothing left to schedule.
+    if (this.disposed) {
+      return;
+    }
+    const cwds = new Set(params.cwds.map((cwd) => resolve(cwd)));
+    const previous = this.fetchFocusByOwner.get(params.ownerId) ?? new Set<string>();
+    if (setsEqual(previous, cwds)) {
+      return;
+    }
+    if (cwds.size === 0) {
+      this.fetchFocusByOwner.delete(params.ownerId);
+    } else {
+      this.fetchFocusByOwner.set(params.ownerId, cwds);
+    }
+    for (const target of this.repoTargets.values()) {
+      void this.syncRepoFetchSchedule(target);
+    }
+  }
+
   getMetrics(): WorkspaceGitServiceMetrics {
     let workspaceListenerCount = 0;
     let repositoryWorkspaceLinkCount = 0;
@@ -789,6 +834,7 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
     let workspaceRefreshQueuedCount = 0;
     let workspaceObservationSetupInFlightCount = 0;
     let fetchInFlightCount = 0;
+    let fetchScheduledRepositoryCount = 0;
 
     for (const target of this.workspaceTargets.values()) {
       workspaceListenerCount += target.listeners.size;
@@ -806,6 +852,9 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
       repositoryWorkspaceLinkCount += target.workspaceKeys.size;
       if (target.fetchInFlight) {
         fetchInFlightCount += 1;
+      }
+      if (target.fetchTimer) {
+        fetchScheduledRepositoryCount += 1;
       }
     }
     for (const target of this.workingTreeWatchTargets.values()) {
@@ -830,6 +879,7 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
       workspaceObservationSetupAdmissionPendingCount:
         this.workspaceObservationSetupLimit.pendingCount,
       fetchInFlightCount,
+      fetchScheduledRepositoryCount,
       snapshotUpdatedListenerCount: this.snapshotUpdatedListeners.size,
       watcherErrorCallbackCount: this.watcherErrorCallbackCount,
       fileObserver: this.fileObserver.getDiagnostics(),
@@ -863,7 +913,7 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
   ): Promise<ProjectCheckoutLitePayload> {
     this.assertNotDisposed();
     const normalizedCwd = resolve(cwd);
-    const status = await this.deps.getCheckoutStatus(normalizedCwd, {
+    const placement = await this.deps.getCheckoutPlacement(normalizedCwd, {
       paseoHome: this.paseoHome,
       worktreesRoot: this.worktreesRoot,
       logger: this.logger,
@@ -872,7 +922,7 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
         : {}),
     });
     const cached = this.getCachedSnapshot(normalizedCwd);
-    if (cached && cached.git.isGit !== status.isGit) {
+    if (cached && cached.git.isGit !== placement.isGit) {
       // A fresh checkout read discovered a repository transition. Keep the
       // shared snapshot current before exposing the new project capability.
       await this.getSnapshot(normalizedCwd, {
@@ -881,7 +931,7 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
         reason: "checkout-classification-changed",
       });
     }
-    if (!status.isGit) {
+    if (!placement.isGit) {
       return checkoutLiteFromGitSnapshot(normalizedCwd, {
         isGit: false,
         currentBranch: null,
@@ -891,14 +941,7 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
         mainRepoRoot: null,
       });
     }
-    return checkoutLiteFromGitSnapshot(normalizedCwd, {
-      isGit: true,
-      currentBranch: status.currentBranch,
-      remoteUrl: status.remoteUrl,
-      repoRoot: status.repoRoot,
-      isPaseoOwnedWorktree: status.isPaseoOwnedWorktree,
-      mainRepoRoot: status.mainRepoRoot,
-    });
+    return checkoutLiteFromGitSnapshot(normalizedCwd, placement);
   }
 
   private getCachedSnapshot(cwd: string): WorkspaceGitRuntimeSnapshot | null {
@@ -2466,7 +2509,7 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
 
     const existingTarget = this.repoTargets.get(repoGitRoot);
     if (existingTarget) {
-      existingTarget.workspaceKeys.add(workspaceTarget.cwd);
+      this.linkWorkspaceToRepoTarget(existingTarget, workspaceTarget.cwd);
       return;
     }
 
@@ -2474,7 +2517,7 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
     if (!this.isActiveObservedWorkspaceTarget(workspaceTarget)) return;
     const establishedTarget = this.repoTargets.get(repoGitRoot);
     if (establishedTarget) {
-      establishedTarget.workspaceKeys.add(workspaceTarget.cwd);
+      this.linkWorkspaceToRepoTarget(establishedTarget, workspaceTarget.cwd);
       return;
     }
     const repoTarget: RepoGitTarget = {
@@ -2487,7 +2530,9 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
       fallbackPollTimer: null,
       fallbackPollQuietTickCount: 0,
       recovery: { attemptCount: 0, timer: null, establishedAt: null, setupTimeoutCount: 0 },
-      intervalId: null,
+      fetchTimer: null,
+      hasOrigin: null,
+      lastFetchStartedAtMs: null,
       fetchInFlight: false,
       bufferedFetchMetadataEvents: [],
       recentFetchRemoteRefChanges: new Map(),
@@ -2510,21 +2555,100 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
       return;
     }
     repoTarget.cwd = fetchWorkspaceTarget.cwd;
-    const facts = fetchWorkspaceTarget.latestFacts;
-    const hasOrigin =
-      facts?.isGit === true
-        ? facts.remoteUrl !== null
-        : await this.deps.hasOriginRemote(fetchWorkspaceTarget.cwd);
-    if (repoTarget.closed || this.repoTargets.get(repoGitRoot) !== repoTarget) {
+    await this.syncRepoFetchSchedule(repoTarget);
+  }
+
+  private linkWorkspaceToRepoTarget(target: RepoGitTarget, workspaceKey: string): void {
+    if (target.workspaceKeys.has(workspaceKey)) {
       return;
     }
-    if (!hasOrigin) {
+    target.workspaceKeys.add(workspaceKey);
+    void this.syncRepoFetchSchedule(target);
+  }
+
+  private isRepoTargetFetchFocused(target: RepoGitTarget): boolean {
+    for (const focusedCwds of this.fetchFocusByOwner.values()) {
+      for (const focusedCwd of focusedCwds) {
+        for (const workspaceKey of target.workspaceKeys) {
+          if (isPathInsideRoot(workspaceKey, focusedCwd)) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  // Resolves once a newly focused repository's first fetch has started, so observation setup
+  // starts that fetch before its coverage refresh reads the checkout.
+  private async syncRepoFetchSchedule(target: RepoGitTarget): Promise<void> {
+    if (target.closed) {
       return;
     }
-    repoTarget.intervalId = setInterval(() => {
-      void this.runRepoFetch(repoTarget);
-    }, BACKGROUND_GIT_FETCH_INTERVAL_MS);
-    void this.runRepoFetch(repoTarget);
+    if (!this.isRepoTargetFetchFocused(target)) {
+      this.stopRepoFetchSchedule(target);
+      return;
+    }
+    if (target.fetchTimer) {
+      return;
+    }
+    const hasOrigin = await this.resolveRepoHasOrigin(target);
+    if (
+      hasOrigin &&
+      !target.closed &&
+      !target.fetchTimer &&
+      this.repoTargets.get(target.repoGitRoot) === target &&
+      this.isRepoTargetFetchFocused(target)
+    ) {
+      this.startRepoFetchSchedule(target);
+    }
+  }
+
+  private resolveRepoHasOrigin(target: RepoGitTarget): Promise<boolean> {
+    target.hasOrigin ??= this.readRepoHasOrigin(target).catch((error: unknown) => {
+      target.hasOrigin = null;
+      this.logger.warn(
+        { err: error, repoGitRoot: target.repoGitRoot, cwd: target.cwd },
+        "Failed to read repository origin; skipping background fetch",
+      );
+      return false;
+    });
+    return target.hasOrigin;
+  }
+
+  private async readRepoHasOrigin(target: RepoGitTarget): Promise<boolean> {
+    const facts = this.workspaceTargets.get(target.cwd)?.latestFacts;
+    if (facts?.isGit === true) {
+      return facts.remoteUrl !== null;
+    }
+    return this.deps.hasOriginRemote(target.cwd);
+  }
+
+  // Focus that returns within the interval waits out the rest of it instead of fetching again.
+  private startRepoFetchSchedule(target: RepoGitTarget): void {
+    const lastFetchStartedAtMs = target.lastFetchStartedAtMs;
+    const elapsedMs =
+      lastFetchStartedAtMs === null ? null : this.deps.now().getTime() - lastFetchStartedAtMs;
+    if (elapsedMs === null || elapsedMs >= BACKGROUND_GIT_FETCH_INTERVAL_MS) {
+      void this.runRepoFetch(target);
+      this.scheduleNextRepoFetch(target, BACKGROUND_GIT_FETCH_INTERVAL_MS);
+      return;
+    }
+    this.scheduleNextRepoFetch(target, BACKGROUND_GIT_FETCH_INTERVAL_MS - elapsedMs);
+  }
+
+  private scheduleNextRepoFetch(target: RepoGitTarget, delayMs: number): void {
+    target.fetchTimer = setTimeout(() => {
+      void this.runRepoFetch(target);
+      this.scheduleNextRepoFetch(target, BACKGROUND_GIT_FETCH_INTERVAL_MS);
+    }, delayMs);
+  }
+
+  private stopRepoFetchSchedule(target: RepoGitTarget): void {
+    if (target.fetchTimer) {
+      clearTimeout(target.fetchTimer);
+      target.fetchTimer = null;
+    }
   }
 
   private async startRepoMetadataObservation(
@@ -4017,6 +4141,7 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
     }
 
     target.fetchInFlight = true;
+    target.lastFetchStartedAtMs = this.deps.now().getTime();
     this.logger.debug(
       { repoGitRoot: target.repoGitRoot, cwd: target.cwd },
       "Running background git fetch",
@@ -4194,13 +4319,19 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
       return;
     }
     const repoTarget = this.repoTargets.get(target.repoGitRoot);
-    repoTarget?.workspaceKeys.delete(target.cwd);
-    if (repoTarget && repoTarget.workspaceKeys.size === 0) {
+    if (!repoTarget) {
+      return;
+    }
+    repoTarget.workspaceKeys.delete(target.cwd);
+    if (repoTarget.workspaceKeys.size === 0) {
       this.closeRepoTarget(repoTarget);
       this.repoTargets.delete(target.repoGitRoot);
-    } else if (repoTarget?.cwd === target.cwd) {
+      return;
+    }
+    if (repoTarget.cwd === target.cwd) {
       repoTarget.cwd = repoTarget.workspaceKeys.values().next().value ?? repoTarget.cwd;
     }
+    void this.syncRepoFetchSchedule(repoTarget);
   }
 
   private removeWorkingTreeWatchListener(cwd: string, listener: () => void): void {
@@ -4305,10 +4436,7 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
 
   private closeRepoTarget(target: RepoGitTarget): void {
     target.closed = true;
-    if (target.intervalId) {
-      clearInterval(target.intervalId);
-      target.intervalId = null;
-    }
+    this.stopRepoFetchSchedule(target);
     if (target.fallbackPollTimer) {
       clearTimeout(target.fallbackPollTimer);
       target.fallbackPollTimer = null;
